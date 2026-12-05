@@ -56,6 +56,26 @@ def candidate(settings: DeliverySettings, revision: int | None = None, command: 
         return release, operation.payload
 
 
+def status(settings: DeliverySettings) -> dict:
+    promotion = LocalPromotion(settings.delivery_local_root)
+    with SessionLocal() as db, db.begin():
+        destination = lock_destination(db)
+        if destination.binding != settings.binding:
+            raise DeliveryError("delivery_binding_changed")
+        active = promotion.current()
+        try:
+            held = promotion._read_pointer(promotion.root / PUBLICATION_HOLD)
+        except FileNotFoundError:
+            held = None
+        return {
+            "public_origin": settings.delivery_public_origin,
+            "active": active.model_dump(mode="json") if active else None,
+            "held": held.model_dump(mode="json") if held else None,
+            "desired_revision": destination.desired_revision,
+            "public_revision": destination.public_revision,
+        }
+
+
 async def verify(settings, promotion, release, payload, origin):
     origin = settings.public_origin(origin) if origin else settings.delivery_public_origin
     async with asyncio.timeout(settings.delivery_http_timeout_seconds):
@@ -95,6 +115,7 @@ async def rebind(settings: DeliverySettings, expected_desired: int, expected_pub
 def main() -> int:
     parser = argparse.ArgumentParser(description="Prepara o verifica un paquete precompilado de Vercel.")
     modes = parser.add_subparsers(dest="command", required=True)
+    modes.add_parser("status")
     stage = modes.add_parser("stage")
     stage.add_argument("--output", required=True, type=Path)
     verify_mode = modes.add_parser("verify")
@@ -110,6 +131,9 @@ def main() -> int:
     args = parser.parse_args()
     try:
         settings = DeliverySettings()
+        if args.command == "status":
+            print(json.dumps(status(settings)))
+            return 0
         if args.command == "rebind-import":
             asyncio.run(rebind(settings, args.expected_desired, args.expected_public))
             print(json.dumps({"public_revision": 0, "desired_revision": args.expected_desired}))

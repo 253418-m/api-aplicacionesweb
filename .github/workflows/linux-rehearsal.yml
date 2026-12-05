@@ -1,0 +1,33 @@
+name: Ensayo Linux de producción
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  rehearsal:
+    if: github.repository == '253418-m/api-aplicacionesweb' && github.event.repository.visibility == 'public'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 35
+    steps:
+      - name: Obtener API que dispara el workflow
+        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          ref: ${{ github.sha }}
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Obtener las fuentes públicas fijadas
+        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          repository: 253418-m/frontend-aplicacionesweb
+          ref: 4070379cb39a23c0a67ed2b7b67e0e5ef758fbe3
+          path: frontend-publico
+          persist-credentials: false
+      - name: Ensayar servicios y entrega
+        shell: bash
+        run: |
+          git merge-base --is-ancestor 589771f32c08fb625b956498b80e1f3907602656 HEAD
+          test "$(git -C frontend-publico rev-parse HEAD)" = 4070379cb39a23c0a67ed2b7b67e0e5ef758fbe3
+          bash infra/production/rehearsal/run.sh "$PWD/frontend-publico"

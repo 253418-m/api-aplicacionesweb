@@ -85,6 +85,8 @@ Al importar usuarios, omite el bootstrap de primer administrador. Antes de inici
 
 ## 5. Entrega a Vercel
 
+El publicador supervisado y su ensayo local se documentan en [Ensayo Linux y publicación automática](rehearsal/README.md). Los pasos manuales siguientes sirven para operación controlada y recuperación.
+
 Vincula los dos proyectos al repositorio `253418-m/frontend-aplicacionesweb`. Usa el build React de `cms-admin/` para Admin. Configura el proyecto público para omitir los builds de Git mediante Ignored Build Step. El publicador sube exclusivamente el artefacto Quarto precompilado. [Configuración Git de Vercel](https://vercel.com/docs/project-configuration/git-configuration) Configura los dominios y desactiva la asignación automática de dominios durante staging, incluida la primera entrega. Verifica los IDs y nombres antes de ejecutar los comandos. Usa la CLI en una versión aprobada y fijada del entorno de operador. El proyecto público recibe solo Build Output API v3. Las credenciales de runtime, el checkout, backups, design-spec y fuentes quedan fuera del paquete. Comprueba límites de tamaño y retención de despliegues de tu plan. [Build Output API](https://vercel.com/docs/build-output-api/v3/configuration) · [Límites](https://vercel.com/docs/limits)
 
 ### Proyecto Admin
