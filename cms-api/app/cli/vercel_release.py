@@ -1,0 +1,131 @@
+"""Inspección y exportación de revisiones. Los comandos no cambian el alias remoto."""
+
+import argparse
+import asyncio
+import json
+from pathlib import Path
+
+import httpx2
+from sqlalchemy import select
+
+from app.core.delivery_config import PUBLICATION_HOLD, DeliverySettings
+from app.infrastructure.database.models import DeliveryOperation
+from app.infrastructure.database.session import SessionLocal
+from app.infrastructure.delivery_http import DeliveryError, GeneratorHTTP
+from app.infrastructure.local_promotion import LocalPromotion, _sync_directory, _write, validate_source_policy
+from app.infrastructure.vercel_release import pack, visible
+from app.schemas.delivery import ActiveRelease
+from app.services.delivery_queue import lock_destination
+
+
+def candidate(settings: DeliverySettings, revision: int | None = None, command: str = "stage"):
+    if not settings.delivery_public_origin:
+        raise DeliveryError("public_origin_required")
+    with SessionLocal() as db, db.begin():
+        destination = lock_destination(db)
+        if destination.binding != settings.binding:
+            raise DeliveryError("delivery_binding_changed")
+        operation = db.scalar(select(DeliveryOperation).where(
+            DeliveryOperation.deployment_key == destination.deployment_key,
+            DeliveryOperation.manifest_revision == destination.desired_revision,
+        ))
+        if (operation is None or operation.delivery_state not in {"PENDING", "LIVE", "WITHDRAWN"}
+                or operation.build_state != "SUCCEEDED" or not operation.artifact_sha256
+                or operation.manifest_revision < destination.public_revision):
+            raise DeliveryError("no_prepared_release")
+        release = ActiveRelease(operation_id=operation.operation_id, revision=operation.manifest_revision,
+                                sha256=operation.artifact_sha256)
+        if revision is not None and revision != release.revision:
+            raise DeliveryError("obsolete_release")
+        promotion = LocalPromotion(settings.delivery_local_root)
+        hold = promotion.root / PUBLICATION_HOLD
+        if command == "hold":
+            if not hold.exists():
+                promotion._check_release(release)
+                _write(hold, release.model_dump_json().encode("utf-8"))
+                _sync_directory(hold.parent)
+            if promotion._read_pointer(hold) != release:
+                raise DeliveryError("different_publication_hold")
+        if command == "resume":
+            if (promotion._read_pointer(hold) != release or promotion.current() != release
+                    or destination.public_operation_id != release.operation_id
+                    or destination.public_revision != release.revision):
+                raise DeliveryError("held_release_not_active")
+            hold.unlink()
+            _sync_directory(hold.parent)
+        return release, operation.payload
+
+
+async def verify(settings, promotion, release, payload, origin):
+    origin = settings.public_origin(origin) if origin else settings.delivery_public_origin
+    async with asyncio.timeout(settings.delivery_http_timeout_seconds):
+        async with httpx2.AsyncClient(trust_env=False, follow_redirects=False) as client:
+            return await visible(client, origin, promotion, release, payload)
+
+
+async def rebind(settings: DeliverySettings, expected_desired: int, expected_public: int) -> None:
+    """Adopta un destino externo tras importar una base y cerrar escritores."""
+    if settings.app_env != "production" or not settings.delivery_public_origin:
+        raise DeliveryError("public_origin_required")
+    promotion = LocalPromotion(settings.delivery_local_root)
+    promotion.initialize()
+    if (promotion.current() is not None or any(promotion.versions.iterdir())
+            or (promotion.root / PUBLICATION_HOLD).exists()):
+        raise DeliveryError("rebind_requires_empty_target")
+    async with httpx2.AsyncClient(trust_env=False, follow_redirects=False,
+                                  timeout=settings.delivery_http_timeout_seconds) as client:
+        policy = await GeneratorHTTP(settings, client).source_policy()
+    validate_source_policy(policy, settings.adopted_slugs)
+    with SessionLocal() as db, db.begin():
+        dest = lock_destination(db)
+        pending = db.scalar(select(DeliveryOperation.operation_id).where(
+            DeliveryOperation.deployment_key == dest.deployment_key,
+            DeliveryOperation.delivery_state == "PENDING").limit(1))
+        if pending or (dest.desired_revision, dest.public_revision) != (expected_desired, expected_public):
+            raise DeliveryError("rebind_state_changed")
+        if dest.binding is None or dest.binding == settings.binding:
+            raise DeliveryError("rebind_requires_historical_binding")
+        dest.binding = settings.binding
+        dest.reserved_routes = policy.reserved_routes
+        dest.asset_digests = policy.asset_digests
+        dest.public_revision = 0
+        dest.public_operation_id = None
+
+
+def main() -> int:
+    parser = argparse.ArgumentParser(description="Prepara o verifica un paquete precompilado de Vercel.")
+    modes = parser.add_subparsers(dest="command", required=True)
+    stage = modes.add_parser("stage")
+    stage.add_argument("--output", required=True, type=Path)
+    verify_mode = modes.add_parser("verify")
+    verify_mode.add_argument("--origin")
+    verify_mode.add_argument("--revision", required=True, type=int)
+    inspect_mode = modes.add_parser("check")
+    inspect_mode.add_argument("--revision", required=True, type=int)
+    for action in ("hold", "resume"):
+        modes.add_parser(action).add_argument("--revision", required=True, type=int)
+    rebind_mode = modes.add_parser("rebind-import")
+    rebind_mode.add_argument("--expected-desired", required=True, type=int)
+    rebind_mode.add_argument("--expected-public", required=True, type=int)
+    args = parser.parse_args()
+    try:
+        settings = DeliverySettings()
+        if args.command == "rebind-import":
+            asyncio.run(rebind(settings, args.expected_desired, args.expected_public))
+            print(json.dumps({"public_revision": 0, "desired_revision": args.expected_desired}))
+            return 0
+        release, payload = candidate(settings, getattr(args, "revision", None), args.command)
+        promo = LocalPromotion(settings.delivery_local_root)
+        if args.command == "stage":
+            pack(promo, release, args.output.absolute())
+        elif args.command == "verify" and not asyncio.run(verify(settings, promo, release, payload, args.origin)):
+            raise DeliveryError("public_release_not_verified")
+        print(release.model_dump_json())
+        return 0
+    except (DeliveryError, OSError, TimeoutError, ValueError) as error:
+        print(json.dumps({"code": error.code if isinstance(error, DeliveryError) else "release_unavailable"}))
+        return 1
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

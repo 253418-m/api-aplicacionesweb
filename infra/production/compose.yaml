@@ -1,0 +1,236 @@
+name: cms-production
+
+x-app: &app
+  init: true
+  restart: unless-stopped
+  stop_grace_period: 25s
+  read_only: true
+  cap_drop: [ALL]
+  security_opt: [no-new-privileges:true]
+  tmpfs: ["/tmp:size=128m,mode=1777"]
+  pids_limit: 128
+  logging:
+    driver: json-file
+    options: {max-size: 10m, max-file: "3"}
+
+x-core-build: &core-build
+  context: ../..
+  dockerfile: infra/production/Dockerfile
+  target: core
+
+x-generator-build: &generator-build
+  context: ../..
+  dockerfile: infra/production/Dockerfile
+  target: generator
+
+x-generator-env: &generator-env
+  GENERATOR_DATA_DIR: /data/cms
+  GENERATOR_TOKEN: ${GENERATOR_TOKEN:?}
+  GENERATOR_TIMEOUT_SECONDS: "120"
+  GENERATOR_LEASE_SECONDS: "150"
+
+x-database: &database
+  DATABASE_URL: ${CMS_DATABASE_URL:?}
+  JWT_SECRET_KEY: ${JWT_SECRET_KEY:?}
+  APP_ENV: production
+
+x-delivery: &delivery
+  DELIVERY_GENERATOR_URL: http://127.0.0.1:8015
+  DELIVERY_GENERATOR_TOKEN: ${GENERATOR_TOKEN:?}
+  DELIVERY_LOCAL_ROOT: /tmp/cms-delivery
+  DELIVERY_SOURCE_REVISION: ${DELIVERY_SOURCE_REVISION:?}
+  DELIVERY_ADOPTED_SLUGS: ${DELIVERY_ADOPTED_SLUGS:-}
+  DELIVERY_PUBLIC_ORIGIN: https://${PUBLIC_HOST:?}
+  DELIVERY_POLL_SECONDS: "5"
+
+x-core-dependency: &core-dependency
+  core:
+    condition: service_healthy
+    restart: true
+
+x-health: &health
+  interval: 30s
+  timeout: 4s
+  retries: 3
+  start_period: 15s
+
+services:
+  proxy:
+    image: caddy:2.10.2-alpine
+    restart: unless-stopped
+    stop_grace_period: 25s
+    ports: ["80:80", "443:443"]
+    networks: [edge, proxy-egress]
+    environment:
+      API_HOST: ${API_HOST:?}
+      PREVIEW_HOST: ${PREVIEW_HOST:?}
+      METRICS_HOST: ${METRICS_HOST:?}
+      ACME_EMAIL: ${ACME_EMAIL:?}
+    volumes:
+      - ./Caddyfile:/etc/caddy/Caddyfile:ro
+      - caddy-data:/data
+      - caddy-config:/config
+    logging:
+      driver: json-file
+      options: {max-size: 10m, max-file: "3"}
+    depends_on: *core-dependency
+
+  core:
+    <<: *app
+    image: cms-core:production
+    build: *core-build
+    networks:
+      edge: {}
+      core-egress: {}
+    mem_limit: 512m
+    volumes: [delivery-data:/tmp/cms-delivery:ro, media-data:/data/media]
+    environment:
+      <<: [*database, *delivery]
+      CMS_MEDIA_DIR: /data/media
+      CORS_ALLOWED_ORIGINS: https://${ADMIN_HOST:?}
+      EDITORIAL_REVIEW_ENABLED: "true"
+      REVIEW_CALLBACK_TOKEN: ${REVIEW_CALLBACK_TOKEN:?}
+      PREVIEW_TICKET_SECRET: ${PREVIEW_TICKET_SECRET:?}
+      PREVIEW_WS_ORIGIN: wss://${PREVIEW_HOST:?}
+      METRICS_SERVICE_ORIGIN: http://127.0.0.1:8017
+      METRICS_QUERY_TOKEN: ${METRICS_QUERY_TOKEN:?}
+    healthcheck:
+      <<: *health
+      test: [CMD, python, -c, "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8000/openapi.json',timeout=2).close()"]
+
+  delivery-worker:
+    <<: *app
+    image: cms-core:production
+    build: *core-build
+    command: [python, -m, app.cli.delivery_worker]
+    network_mode: service:core
+    mem_limit: 480m
+    depends_on:
+      <<: *core-dependency
+      generator-api: {condition: service_healthy}
+    environment:
+      <<: [*database, *delivery]
+    volumes:
+      - delivery-data:/tmp/cms-delivery
+      - ${RELEASE_EXPORT_DIR:?}:/exports
+
+  review-worker:
+    <<: *app
+    image: cms-core:production
+    build: *core-build
+    command: [python, -m, app.cli.review_worker]
+    network_mode: service:core
+    depends_on:
+      <<: *core-dependency
+      review-agent: {condition: service_healthy}
+    mem_limit: 256m
+    environment:
+      <<: *database
+      EDITORIAL_REVIEW_ENABLED: "true"
+      REVIEW_WORKER_ENABLED: "true"
+      REVIEW_AGENT_URL: http://127.0.0.1:8011
+      REVIEW_CALLBACK_URL: http://127.0.0.1:8000
+      REVIEW_AGENT_TOKEN: ${REVIEW_AGENT_TOKEN:?}
+      REVIEW_CALLBACK_TOKEN: ${REVIEW_CALLBACK_TOKEN:?}
+      REVIEW_POLL_SECONDS: "10"
+
+  review-agent:
+    <<: *app
+    build: {context: ../.., dockerfile: infra/production/Dockerfile, target: review}
+    network_mode: service:core
+    depends_on: *core-dependency
+    mem_limit: 192m
+    environment:
+      REVIEW_AGENT_TOKEN: ${REVIEW_AGENT_TOKEN:?}
+    healthcheck:
+      <<: *health
+      test: [CMD, python, -c, "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8011/health',timeout=2).close()"]
+
+  generator-api:
+    <<: *app
+    image: cms-generator:production
+    build: *generator-build
+    network_mode: service:core
+    depends_on: *core-dependency
+    mem_limit: 384m
+    environment: *generator-env
+    volumes: [generator-data:/data/cms]
+    healthcheck:
+      <<: *health
+      test: [CMD, python, -c, "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8015/health',timeout=2).close()"]
+
+  generator-worker:
+    <<: *app
+    image: cms-generator:production
+    build: *generator-build
+    command: [python, -m, site_generator.worker]
+    network_mode: none
+    mem_limit: 1536m
+    stop_grace_period: 140s
+    depends_on:
+      generator-api: {condition: service_healthy}
+    environment:
+      <<: *generator-env
+      METRICS_ROUTE_SECRET: ${METRICS_ROUTE_SECRET:?}
+      CMS_MEDIA_DIR: /data/media
+    volumes: [generator-data:/data/cms, media-data:/data/media:ro]
+
+  source-register:
+    <<: *app
+    image: cms-generator:production
+    profiles: [operator]
+    restart: "no"
+    build: *generator-build
+    entrypoint: [python, -m, site_generator.sources, /sources, --require-lock]
+    network_mode: none
+    environment:
+      GENERATOR_DATA_DIR: /data/cms
+      GENERATOR_PUBLIC_ADMIN_URL: https://${ADMIN_HOST:?}/
+      GENERATOR_METRICS_ORIGIN: ${GENERATOR_METRICS_ORIGIN:-}
+      METRICS_ROUTE_SECRET: ${METRICS_ROUTE_SECRET:?}
+    volumes:
+      - generator-data:/data/cms
+      - ${PUBLIC_SOURCES_DIR:?}:/sources:ro
+
+  preview:
+    <<: *app
+    build: {context: ../.., dockerfile: infra/production/Dockerfile, target: preview}
+    network_mode: service:core
+    depends_on: *core-dependency
+    mem_limit: 192m
+    environment:
+      PREVIEW_TICKET_SECRET: ${PREVIEW_TICKET_SECRET:?}
+      PREVIEW_ALLOWED_ORIGINS: https://${ADMIN_HOST:?}
+      PREVIEW_PUBLIC_ASSET_BASE: https://${PUBLIC_HOST:?}/
+    healthcheck:
+      <<: *health
+      test: [CMD, python, -c, "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8012/health',timeout=2).close()"]
+
+  metrics:
+    <<: *app
+    build: {context: ../.., dockerfile: infra/production/Dockerfile, target: metrics}
+    network_mode: service:core
+    depends_on: *core-dependency
+    mem_limit: 384m
+    environment:
+      METRICS_DB_PATH: /data/cms/events.sqlite
+      METRICS_ALLOWED_ORIGINS: https://${PUBLIC_HOST:?}
+      METRICS_QUERY_TOKEN: ${METRICS_QUERY_TOKEN:?}
+      METRICS_ROUTE_SECRET: ${METRICS_ROUTE_SECRET:?}
+    volumes: [metrics-data:/data/cms]
+    healthcheck:
+      <<: *health
+      test: [CMD, python, -c, "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8017/health',timeout=2).close()"]
+
+volumes:
+  caddy-data:
+  caddy-config:
+  delivery-data:
+  generator-data:
+  metrics-data:
+  media-data:
+
+networks:
+  edge: {internal: true}
+  core-egress: {}
+  proxy-egress: {}

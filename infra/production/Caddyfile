@@ -1,0 +1,83 @@
+{
+    email {$ACME_EMAIL}
+    admin off
+    servers {
+        timeouts {
+            read_header 5s
+            read_body 20s
+            idle 60s
+        }
+    }
+}
+
+{$API_HOST} {
+    header -Server
+    route {
+        @internal path_regexp internal ^/api/v1/documents/[^/]+/review-report/?$
+        respond @internal 404
+        @upload {
+            method POST
+            path /api/v1/media
+        }
+        handle @upload {
+            request_body {
+                max_size 10485760
+            }
+            reverse_proxy core:8000 {
+                transport http {
+                    dial_timeout 3s
+                    response_header_timeout 20s
+                }
+            }
+        }
+        @admin path /api/v1/*
+        handle @admin {
+            request_body {
+                max_size 2MB
+            }
+            reverse_proxy core:8000 {
+                transport http {
+                    dial_timeout 3s
+                    response_header_timeout 20s
+                }
+            }
+        }
+        respond 404
+    }
+}
+
+{$PREVIEW_HOST} {
+    header -Server
+    @session path_regexp session ^/api/v1/documents/[0-9a-fA-F-]+/live-preview$
+    handle @session {
+        reverse_proxy core:8012 {
+            stream_timeout 11m
+            transport http {
+                dial_timeout 3s
+                response_header_timeout 8s
+            }
+        }
+    }
+    handle {
+        respond 404
+    }
+}
+
+{$METRICS_HOST} {
+    header -Server
+    @ingest path /v1/beacon.js /v1/collect
+    handle @ingest {
+        request_body {
+            max_size 2048
+        }
+        reverse_proxy core:8017 {
+            transport http {
+                dial_timeout 3s
+                response_header_timeout 8s
+            }
+        }
+    }
+    handle {
+        respond 404
+    }
+}

@@ -1,0 +1,12 @@
+# Demo efímera con cloudflared en el host. Requiere Compose >= 2.24.4.
+services:
+  proxy:
+    ports: !override ["127.0.0.1:8780:8780"]
+    environment:
+      DEMO_BIND: 0.0.0.0
+      DEMO_UPSTREAM: core
+    volumes:
+      - ./Caddyfile.tunnel:/etc/caddy/Caddyfile:ro
+  core:
+    environment:
+      PREVIEW_WS_ORIGIN: wss://${DEMO_TUNNEL_HOST:?}
