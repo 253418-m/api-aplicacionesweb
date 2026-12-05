@@ -1,7 +1,7 @@
 """Flujo editorial sintético a través de Caddy y el publicador simulado."""
 
 import asyncio
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 from hashlib import sha256
 import json
 import os
@@ -147,8 +147,8 @@ def main():
         })
         wait_delivery(publish("/documents/" + doc["document_id"]))
     assert b"Sitio sint" in request(PUBLIC + "/cms/")
-    day = datetime.now(UTC).date().isoformat()
-    api("/metrics?" + urlencode({"date_from": day, "date_to": day}))
+    day = datetime.now(UTC).date()
+    api("/metrics?" + urlencode({"date_from": (day - timedelta(days=1)).isoformat(), "date_to": day.isoformat()}))
 
     def upload(name, color):
         path = "/media?" + urlencode({"name": name, "site_key": "personal-blog"})
