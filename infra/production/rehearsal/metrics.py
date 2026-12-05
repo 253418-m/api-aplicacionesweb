@@ -13,13 +13,19 @@ def mib(value):
 
 
 rows = defaultdict(lambda: [0.0, 0.0, 0.0, 0.0])
+samples = []
 for line in Path(sys.argv[1]).read_text().splitlines():
+    if line == "sample":
+        samples.append({})
+        continue
     name, cpu, ram, disk = line.split("|")
     read, written = disk.split("/")
     values = float(cpu.rstrip("%")), mib(ram.split("/")[0]), mib(read), mib(written)
+    samples[-1][name] = values[1]
     rows[name] = [max(old, sample) for old, sample in zip(rows[name], values, strict=True)]
 if not rows:
     raise SystemExit("El ensayo no produjo métricas de contenedores.")
+print(f"Pico agregado simultáneo muestreado: {max(sum(sample.values()) for sample in samples):.1f} MiB.")
 print("| Contenedor | CPU máxima % | RAM máxima MiB | Lectura MiB | Escritura MiB |")
 print("| --- | ---: | ---: | ---: | ---: |")
 for name, values in sorted(rows.items()):

@@ -14,6 +14,16 @@ dc=(docker compose --project-name "$project" --env-file "$work/settings.env"
 cleanup() {
     status=$?
     if [[ -n "${sampler:-}" ]]; then kill "$sampler" 2>/dev/null || true; wait "$sampler" 2>/dev/null || true; fi
+    if [[ -s "$work/stats.txt" ]]; then
+        {
+            printf '\n### Recursos muestreados\n\n'
+            python3 "$rehearsal/metrics.py" "$work/stats.txt" || true
+            printf '\n~~~\n'
+            docker system df || true
+            df -h "$work" || true
+            printf '~~~\n'
+        } | tee -a "$summary"
+    fi
     if [[ -f "$work/settings.env" ]]; then
         "${dc[@]}" ps -a || true
         if (( status )); then "${dc[@]}" logs --tail=30 || true; fi
@@ -69,7 +79,7 @@ docker compose version
 "${dc[@]}" config --quiet
 started=$SECONDS
 "${dc[@]}" build
-printf 'Compilación de imágenes: %ss\n\n' "$(( SECONDS - started ))" >> "$summary"
+printf 'Compilación de imágenes: %ss\n\n' "$(( SECONDS - started ))" | tee -a "$summary"
 "${dc[@]}" up -d --wait postgres
 "${dc[@]}" run --rm --no-deps core python -m alembic upgrade head
 "${dc[@]}" run --rm --no-deps core python -m alembic current
@@ -86,7 +96,14 @@ for attempt in {1..20}; do
     sleep 1
 done
 openssl x509 -in "$work/ca.crt" -noout >/dev/null
+"${dc[@]}" exec -T core cat /etc/ssl/certs/ca-certificates.crt > "$work/system-ca.crt"
+chmod 644 "$work/system-ca.crt"
 "${dc[@]}" up -d --wait delivery-worker
+# Reproduce la configuración anterior y luego agrega la CA al almacén que usa OpenSSL.
+"${dc[@]}" exec -T delivery-worker python - untrusted < "$rehearsal/probe_tls.py" | tee -a "$summary"
+printf '\n' >> "$work/system-ca.crt"
+cat "$work/ca.crt" >> "$work/system-ca.crt"
+"${dc[@]}" exec -T delivery-worker python - trusted < "$rehearsal/probe_tls.py" | tee -a "$summary"
 curl --fail --silent --cacert "$work/ca.crt" https://metrics.test/v1/beacon.js >/dev/null
 
 export REHEARSAL_PASSWORD="$(openssl rand -hex 20)"
@@ -98,18 +115,10 @@ python3 -m venv "$work/venv"
 install -m 755 "$rehearsal/fake_vercel.py" "$work/fake-vercel"
 (
     while :; do
+        printf 'sample\n'
         docker stats --no-stream --format '{{.Name}}|{{.CPUPerc}}|{{.MemUsage}}|{{.BlockIO}}'
         sleep 3
     done
 ) > "$work/stats.txt" &
 sampler=$!
 "$work/venv/bin/python" "$rehearsal/smoke.py" -- "${dc[@]}" | tee -a "$summary"
-kill "$sampler" 2>/dev/null || true
-wait "$sampler" 2>/dev/null || true
-sampler=
-printf '\n### Recursos muestreados\n\n' >> "$summary"
-python3 "$rehearsal/metrics.py" "$work/stats.txt" >> "$summary"
-printf '\n%s\n' '~~~' >> "$summary"
-docker system df >> "$summary"
-df -h "$work" >> "$summary"
-printf '%s\n' '~~~' >> "$summary"

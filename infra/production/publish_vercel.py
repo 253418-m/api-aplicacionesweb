@@ -63,13 +63,22 @@ class Publisher:
         self.http = build_opener(NoRedirect(), HTTPSHandler(context=ssl.create_default_context(cafile=args.ca_file)))
 
     def worker(self, action, *args, allowed=()):
+        if action == "verify" and self.args.trace_verification:
+            args = (*args, "--trace")
         result = run([*self.args.compose, "exec", "-T", "delivery-worker", "python", "-m",
                       "app.cli.vercel_release", action, *args])
         payload = json.loads(result.stdout)
         if result.returncode:
             if payload.get("code") in allowed:
                 return None
-            raise PublicationError("worker_rejected_" + action)
+            code = payload.get("code", "")
+            if not isinstance(code, str) or not re.fullmatch("[a-z0-9_]{1,72}", code):
+                code = "unknown_error"
+            if action == "verify" and payload.get("phase") in {"candidate", "stable"}:
+                print(json.dumps({"verification": payload}), file=sys.stderr)
+            raise PublicationError("worker_rejected_" + action + ":" + code)
+        if action == "verify" and self.args.trace_verification and result.stderr:
+            print(result.stderr.strip(), file=sys.stderr)
         return payload
 
     def marker(self):
@@ -169,6 +178,7 @@ def main():
     parser.add_argument("--vercel", default="vercel")
     parser.add_argument("--candidate-suffix", default=".vercel.app")
     parser.add_argument("--ca-file")
+    parser.add_argument("--trace-verification", action="store_true")
     parser.add_argument("--watch", action="store_true")
     parser.add_argument("compose", nargs="+", help="Comando Compose después de --.")
     args = parser.parse_args()

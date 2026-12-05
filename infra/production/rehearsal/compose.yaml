@@ -11,6 +11,7 @@ services:
   delivery-worker:
     volumes:
       - ${REHEARSAL_DIR:?}/ca.crt:/usr/local/lib/python3.13/site-packages/certifi/cacert.pem:ro
+      - ${REHEARSAL_DIR:?}/system-ca.crt:/etc/ssl/certs/ca-certificates.crt:ro
     environment:
       DELIVERY_POLL_SECONDS: "1"
   review-worker:

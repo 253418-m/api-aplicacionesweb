@@ -1,5 +1,6 @@
 """Empaqueta una revisión verificada y comprueba el dominio público de Vercel."""
 
+from collections.abc import Callable
 from hashlib import sha256
 import json
 from pathlib import Path
@@ -74,7 +75,8 @@ def pack(promotion: LocalPromotion, release: ActiveRelease, output: Path) -> Non
 
 
 async def visible(client: httpx2.AsyncClient, origin: str, promotion: LocalPromotion,
-                  release: ActiveRelease, payload: dict) -> bool:
+                  release: ActiveRelease, payload: dict, *,
+                  report: Callable[[dict], None] | None = None) -> bool:
     _, entries = artifact(promotion, release)
     canonical = payload["target"]["canonical_path"]
     target = canonical.removeprefix("/") + "index.html"
@@ -82,38 +84,63 @@ async def visible(client: httpx2.AsyncClient, origin: str, promotion: LocalPromo
               canonical: target}
     if "proyectos/index.html" in entries:
         checks["/proyectos/"] = "proyectos/index.html"
-    params = {"_cms_revision": str(release.revision)}
-    try:
-        async with client.stream("GET", f"{origin}/{MARKER}", params=params,
-                                 headers={"Cache-Control": "no-cache"}) as response:
-            if response.status_code != 200:
-                return False
-            response_bytes = bytearray()
-            async for data in response.aiter_bytes():
-                if len(response_bytes) + len(data) > 1024:
-                    return False
-                response_bytes.extend(data)
-        if ActiveRelease.model_validate_json(response_bytes) != release:
-            return False
-        for route, name in checks.items():
-            expected = entries.get(name)
-            async with client.stream("GET", origin + route, params=params,
+
+    for route, name in [(f"/{MARKER}", MARKER), *checks.items()]:
+        marker = name == MARKER
+        expected = entries.get(name)
+        expected_status = 200 if marker or expected is not None else 404
+        expected_marker = release.model_dump_json().encode("utf-8")
+        details = {
+            "route": route, "expected_http": expected_status,
+            "expected_size": len(expected_marker) if marker else expected.size if expected else None,
+            "expected_sha256": sha256(expected_marker).hexdigest() if marker else expected.sha256 if expected else None,
+            "received_http": None, "received_size": None, "received_sha256": None,
+        }
+        code = "ok"
+        try:
+            async with client.stream("GET", origin + route, params={"_cms_revision": str(release.revision)},
                                      headers={"Cache-Control": "no-cache"}) as response:
-                if expected is None:
-                    if response.status_code != 404:
-                        return False
-                    continue
-                if response.status_code != 200:
-                    return False
-                digest = sha256()
-                size = 0
-                async for data in response.aiter_bytes():
-                    size += len(data)
-                    if size > expected.size:
-                        return False
-                    digest.update(data)
-                if size != expected.size or digest.hexdigest() != expected.sha256:
-                    return False
-    except (httpx2.HTTPError, ValidationError):
-        return False
+                details["received_http"] = response.status_code
+                if response.status_code != expected_status:
+                    code = "http_status_mismatch"
+                elif expected_status == 200:
+                    digest = sha256()
+                    size = 0
+                    data = bytearray()
+                    limit = 1024 if marker else expected.size
+                    async for chunk in response.aiter_bytes():
+                        size += len(chunk)
+                        digest.update(chunk)
+                        if size > limit:
+                            code = "body_size_exceeded"
+                            details["partial"] = True
+                            break
+                        if marker:
+                            data.extend(chunk)
+                    details.update(received_size=size, received_sha256=digest.hexdigest())
+                    if code == "ok":
+                        if marker:
+                            if ActiveRelease.model_validate_json(data) != release:
+                                code = "release_marker_mismatch"
+                        elif size != expected.size:
+                            code = "body_size_mismatch"
+                        elif digest.hexdigest() != expected.sha256:
+                            code = "body_sha256_mismatch"
+        except ValidationError:
+            code = "invalid_release_marker"
+        except (httpx2.HTTPError, TimeoutError) as error:
+            code = "release_transport_error"
+            details["exceptions"] = exception_types(error)
+        if report is not None:
+            report(dict(details, code=code))
+        if code != "ok":
+            return False
     return True
+
+
+def exception_types(error: BaseException) -> list[str]:
+    types = []
+    while error is not None and len(types) < 6:
+        types.append(type(error).__name__)
+        error = error.__cause__ or error.__context__
+    return types

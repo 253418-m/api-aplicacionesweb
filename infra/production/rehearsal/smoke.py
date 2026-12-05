@@ -69,7 +69,7 @@ async def preview(ticket):
 def publish_command():
     return [sys.executable, str(Path(__file__).resolve().parents[1] / "publish_vercel.py"),
             "--exports", str(ROOT / "exports"), "--origin", PUBLIC, "--ca-file", str(ROOT / "ca.crt"),
-            "--vercel", str(ROOT / "fake-vercel"), "--candidate-suffix", ".test", "--", *COMPOSE]
+            "--trace-verification", "--vercel", str(ROOT / "fake-vercel"), "--candidate-suffix", ".test", "--", *COMPOSE]
 
 
 def main():
@@ -101,14 +101,16 @@ def main():
                 recovered = True
                 # El alias cambió y se perdió la respuesta. Reinicia el worker y conserva el estado.
                 subprocess.run([*COMPOSE, "restart", "delivery-worker"], check=True, timeout=80)
+            if step.stderr and not step.returncode:
+                print(step.stderr.strip(), flush=True)
             state = api("/operations/" + operation["operation_id"])
             if compiled_in is None and state["build_state"] == "SUCCEEDED":
                 compiled_in = time.monotonic() - started
+                print(f"- Compilación observada en {compiled_in:.1f} s", flush=True)
             assert state["delivery_state"] not in {"FAILED", "SUPERSEDED"}, state["error_code"]
             if state["delivery_state"] == intended and not (ROOT / "exports/publisher-state.json").exists():
                 assert not lose_ack or recovered
                 assert compiled_in is not None
-                print(f"- Compilación observada en {compiled_in:.1f} s")
                 print(f"- {intended}, revisión {state['manifest_revision']}, {time.monotonic()-started:.1f} s"
                       f" (compilación, verificación y entrega)")
                 return

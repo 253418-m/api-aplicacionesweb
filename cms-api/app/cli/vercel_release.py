@@ -76,11 +76,11 @@ def status(settings: DeliverySettings) -> dict:
         }
 
 
-async def verify(settings, promotion, release, payload, origin):
+async def verify(settings, promotion, release, payload, origin, *, report=None):
     origin = settings.public_origin(origin) if origin else settings.delivery_public_origin
     async with asyncio.timeout(settings.delivery_http_timeout_seconds):
         async with httpx2.AsyncClient(trust_env=False, follow_redirects=False) as client:
-            return await visible(client, origin, promotion, release, payload)
+            return await visible(client, origin, promotion, release, payload, report=report)
 
 
 async def rebind(settings: DeliverySettings, expected_desired: int, expected_public: int) -> None:
@@ -120,6 +120,7 @@ def main() -> int:
     stage.add_argument("--output", required=True, type=Path)
     verify_mode = modes.add_parser("verify")
     verify_mode.add_argument("--origin")
+    verify_mode.add_argument("--trace", action="store_true")
     verify_mode.add_argument("--revision", required=True, type=int)
     inspect_mode = modes.add_parser("check")
     inspect_mode.add_argument("--revision", required=True, type=int)
@@ -142,8 +143,21 @@ def main() -> int:
         promo = LocalPromotion(settings.delivery_local_root)
         if args.command == "stage":
             pack(promo, release, args.output.absolute())
-        elif args.command == "verify" and not asyncio.run(verify(settings, promo, release, payload, args.origin)):
-            raise DeliveryError("public_release_not_verified")
+        elif args.command == "verify":
+            checks = []
+            phase = "candidate" if args.origin else "stable"
+            try:
+                ready = asyncio.run(verify(settings, promo, release, payload, args.origin, report=checks.append))
+            except TimeoutError:
+                print(json.dumps({"code": "verification_timeout", "phase": phase, "checks": checks}))
+                return 1
+            if not ready:
+                print(json.dumps({"code": checks[-1]["code"], "phase": phase, "checks": checks}))
+                return 1
+            if args.trace:
+                import sys
+                print(json.dumps({"phase": phase, "checks": checks}), file=sys.stderr)
+
         print(release.model_dump_json())
         return 0
     except (DeliveryError, OSError, TimeoutError, ValueError) as error:
