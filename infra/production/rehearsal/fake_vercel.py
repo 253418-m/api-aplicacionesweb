@@ -28,6 +28,9 @@ def main():
         assert "cmsRevision=" + str(marker["revision"]) in sys.argv
         release = sites / "releases" / str(marker["operation_id"])
         shutil.copytree(static, release, dirs_exist_ok=True)
+        release.chmod(0o755)
+        for path in release.rglob("*"):
+            path.chmod(0o755 if path.is_dir() else 0o644)
         point(sites, "candidate", release)
         print("https://candidate.test")
     elif sys.argv[1] == "promote":
