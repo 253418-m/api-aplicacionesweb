@@ -136,7 +136,11 @@ def main():
             "title": "Sitio sintético " + slug, "slug": slug, "site_key": site, "content_type": "LANDING",
             "template_id": template("Plantilla " + slug, "LANDING", layout, default=slug == "inicio"),
             "metadata_values": {"description": "Contenido creado por el ensayo"},
-            "canvas_blocks": [{"order_index": 1, "block_type": "PARAGRAPH", "content_payload": {"text": "Ensayo"}}],
+            "canvas_blocks": [
+                {"order_index": 1, "block_type": "HEADING", "content_payload": {"text": "Sitio sint?tico", "level": 1}},
+                *[{"order_index": index + 2, "block_type": "HEADING", "content_payload": {"text": f"Secci?n {index + 1}", "level": 2}} for index in range(4)],
+                {"order_index": 6, "block_type": "PARAGRAPH", "content_payload": {"text": "Ensayo"}},
+            ],
         })
         wait_delivery(publish("/documents/" + doc["document_id"]))
     assert b"Sitio sint" in request(PUBLIC + "/cms/")
