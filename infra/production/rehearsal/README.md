@@ -25,7 +25,15 @@ python3 infra/production/publish_vercel.py --watch \
   docker compose --env-file /etc/cms/production.env -f infra/production/compose.yaml
 ```
 
-Ejecuta este comando como un servicio supervisado con reinicio tras fallos y espera entre reintentos. Coordina promociones y cambios de DNS con ese único servicio. Para intervención, detén el supervisor y sigue el procedimiento manual de conciliación. El candidato debe ser accesible por HTTPS para que el verificador lea sus rutas. Si aplica protección de despliegues, añade un mecanismo aprobado de acceso al verificador antes de habilitar el publicador. El ensayo usa el protocolo real de Core y un adaptador simulado. La CLI, sus permisos y los dominios de Vercel requieren un ensayo autorizado posterior.
+Ejecuta este comando como un servicio supervisado con reinicio tras fallos y espera entre reintentos. Coordina promociones y cambios de DNS con ese único servicio. Para intervención, detén el supervisor y sigue el procedimiento manual de conciliación. El verificador consulta el candidato y el dominio estable por HTTPS. El ensayo usa el protocolo real de Core y un adaptador simulado. La CLI, sus permisos y los dominios de Vercel requieren un ensayo autorizado posterior.
+
+### Candidatos protegidos en EC2
+
+Mantén **Vercel Authentication → Standard Protection** en el proyecto público. En **Settings → Deployment Protection → Protection Bypass for Automation**, genera un secreto para el publicador de ese proyecto. Guarda su valor con un editor privado en el archivo de entorno exclusivo del servicio del publicador (por ejemplo, `/etc/cms/vercel-publisher.env` con permisos `0600`, cargado por `EnvironmentFile=` en systemd). Usa el nombre `VERCEL_AUTOMATION_BYPASS_SECRET`. Mantén ese archivo fuera del checkout, de `production.env`, de Compose y del directorio de exportación. Al rotarlo, actualiza el archivo privado y reinicia el servicio. [Protection Bypass for Automation](https://vercel.com/docs/deployment-protection/methods-to-bypass-deployment-protection/protection-bypass-automation)
+
+El publicador confirma mediante la CLI autenticada que la URL canónica del candidato corresponde al `projectId` de `--project-link` y a la revisión esperada. Pasa el secreto por entrada estándar al proceso de verificación del worker mediante `docker compose exec -T`. El worker lo envía en el encabezado `x-vercel-protection-bypass` únicamente al origen HTTPS del candidato, con validación TLS y sin seguir redirecciones. El dominio estable se comprueba sin ese encabezado.
+
+Para actualizar, pausa el publicador, actualiza el script y reconstruye y recrea `delivery-worker` con la misma revisión de código. Conserva los volúmenes de entrega y el estado del publicador. Con la CLI autenticada, verifica acceso de lectura a `vercel api /v9/projects/miguelblog --scope <slug-del-espacio>` y que el enlace corresponda al proyecto público. Reinicia el supervisor cuando la primera publicación esté autorizada. Una respuesta de autenticación del candidato o una identidad incompatible detiene la operación antes de promover. Si se omite la variable, continúa el flujo sin bypass que usa el ensayo Linux.
 
 ## Dimensionamiento y requisitos
 

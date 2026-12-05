@@ -4,6 +4,8 @@ import argparse
 import asyncio
 import json
 from pathlib import Path
+import re
+import sys
 
 import httpx2
 from sqlalchemy import select
@@ -76,10 +78,25 @@ def status(settings: DeliverySettings) -> dict:
         }
 
 
-async def verify(settings, promotion, release, payload, origin, *, report=None):
+async def verify(settings, promotion, release, payload, origin, *, report=None, bypass_secret=None):
     origin = settings.public_origin(origin) if origin else settings.delivery_public_origin
+    hooks = {}
+    if bypass_secret is not None:
+        if (origin is None or not re.fullmatch(r"https://[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.vercel\.app", origin)):
+            raise DeliveryError("invalid_vercel_candidate")
+        candidate_url = httpx2.URL(origin)
+        if settings.delivery_public_origin and candidate_url == httpx2.URL(settings.delivery_public_origin):
+            raise DeliveryError("invalid_vercel_candidate")
+
+        async def add_candidate_header(request):
+            if (request.url.scheme, request.url.host, request.url.port) != (
+                    candidate_url.scheme, candidate_url.host, candidate_url.port):
+                raise DeliveryError("invalid_vercel_candidate")
+            request.headers["x-vercel-protection-bypass"] = bypass_secret
+
+        hooks["request"] = [add_candidate_header]
     async with asyncio.timeout(settings.delivery_http_timeout_seconds):
-        async with httpx2.AsyncClient(trust_env=False, follow_redirects=False) as client:
+        async with httpx2.AsyncClient(trust_env=False, follow_redirects=False, event_hooks=hooks) as client:
             return await visible(client, origin, promotion, release, payload, report=report)
 
 
@@ -121,6 +138,7 @@ def main() -> int:
     verify_mode = modes.add_parser("verify")
     verify_mode.add_argument("--origin")
     verify_mode.add_argument("--trace", action="store_true")
+    verify_mode.add_argument("--bypass-stdin", action="store_true")
     verify_mode.add_argument("--revision", required=True, type=int)
     inspect_mode = modes.add_parser("check")
     inspect_mode.add_argument("--revision", required=True, type=int)
@@ -144,10 +162,18 @@ def main() -> int:
         if args.command == "stage":
             pack(promo, release, args.output.absolute())
         elif args.command == "verify":
+            bypass_secret = None
+            if args.bypass_stdin:
+                if not args.origin:
+                    raise DeliveryError("invalid_vercel_candidate")
+                bypass_secret = sys.stdin.read(4097)
+                if not re.fullmatch(r"[!-~]{1,4096}", bypass_secret):
+                    raise DeliveryError("invalid_bypass_secret")
             checks = []
             phase = "candidate" if args.origin else "stable"
             try:
-                ready = asyncio.run(verify(settings, promo, release, payload, args.origin, report=checks.append))
+                ready = asyncio.run(verify(settings, promo, release, payload, args.origin,
+                                           report=checks.append, bypass_secret=bypass_secret))
             except TimeoutError:
                 print(json.dumps({"code": "verification_timeout", "phase": phase, "checks": checks}))
                 return 1
@@ -155,7 +181,6 @@ def main() -> int:
                 print(json.dumps({"code": checks[-1]["code"], "phase": phase, "checks": checks}))
                 return 1
             if args.trace:
-                import sys
                 print(json.dumps({"phase": phase, "checks": checks}), file=sys.stderr)
 
         print(release.model_dump_json())

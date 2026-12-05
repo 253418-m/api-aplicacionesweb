@@ -16,6 +16,9 @@ from urllib.request import HTTPRedirectHandler, HTTPSHandler, Request, build_ope
 from uuid import UUID, uuid4
 
 
+BYPASS_ENV = "VERCEL_AUTOMATION_BYPASS_SECRET"
+
+
 class PublicationError(Exception):
     pass
 
@@ -25,9 +28,12 @@ class NoRedirect(HTTPRedirectHandler):
         return None
 
 
-def run(args, *, cwd=None, timeout=45):
+def run(args, *, cwd=None, timeout=45, stdin=None):
+    env = os.environ.copy()
+    env.pop(BYPASS_ENV, None)
     try:
-        return subprocess.run(args, cwd=cwd, timeout=timeout, capture_output=True, text=True, encoding="utf-8")
+        return subprocess.run(args, cwd=cwd, timeout=timeout, capture_output=True, text=True,
+                              encoding="utf-8", env=env, input=stdin)
     except (OSError, subprocess.TimeoutExpired):
         raise PublicationError("command_unavailable") from None
 
@@ -60,13 +66,21 @@ class Publisher:
         self.args = args
         self.path = args.exports / "publisher-state.json"
         self.origin = origin(args.origin)
+        self.bypass_secret = os.environ.get(BYPASS_ENV)
+        if self.bypass_secret is not None:
+            if not re.fullmatch(r"[!-~]{1,4096}", self.bypass_secret):
+                raise PublicationError("invalid_bypass_secret")
+            if not args.project_link:
+                raise PublicationError("bypass_requires_project_link")
         self.http = build_opener(NoRedirect(), HTTPSHandler(context=ssl.create_default_context(cafile=args.ca_file)))
 
-    def worker(self, action, *args, allowed=()):
+    def worker(self, action, *args, allowed=(), bypass_secret=None):
         if action == "verify" and self.args.trace_verification:
             args = (*args, "--trace")
+        if bypass_secret is not None:
+            args = (*args, "--bypass-stdin")
         result = run([*self.args.compose, "exec", "-T", "delivery-worker", "python", "-m",
-                      "app.cli.vercel_release", action, *args])
+                      "app.cli.vercel_release", action, *args], stdin=bypass_secret)
         payload = json.loads(result.stdout)
         if result.returncode:
             if payload.get("code") in allowed:
@@ -123,6 +137,27 @@ class Publisher:
         save(self.path, state)
         return state
 
+    def validate_vercel_candidate(self, candidate, revision):
+        host = urlsplit(candidate).hostname
+        if not re.fullmatch(r"[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.vercel\.app", host):
+            raise PublicationError("invalid_vercel_candidate")
+        project = json.loads(self.args.project_link.read_text(encoding="utf-8"))
+        project_id = project["projectId"]
+        org_id = project["orgId"]
+        if not re.fullmatch(r"prj_[A-Za-z0-9]+", project_id) or not re.fullmatch(r"[A-Za-z0-9_]+", org_id):
+            raise PublicationError("invalid_vercel_project_link")
+        endpoint = f"/v13/deployments/{host}"
+        if org_id.startswith("team_"):
+            endpoint += f"?teamId={org_id}"
+        result = run([self.args.vercel, "api", endpoint, "-X", "GET"])
+        if result.returncode:
+            raise PublicationError("candidate_identity_unavailable")
+        deployment = json.loads(result.stdout)
+        if (deployment.get("url") != host or deployment.get("projectId") != project_id
+                or deployment.get("readyState") != "READY" or deployment.get("target") != "production"
+                or (deployment.get("meta") or {}).get("cmsRevision") != str(revision)):
+            raise PublicationError("candidate_identity_mismatch")
+
     def step(self):
         status = self.worker("status")
         if status["public_origin"] != self.origin:
@@ -162,7 +197,9 @@ class Publisher:
             return "completed"
         if observed != state["previous"] or status["active"] != state["previous"]:
             raise PublicationError("unexpected_stable_release")
-        self.worker("verify", *revision, "--origin", candidate)
+        if self.bypass_secret is not None:
+            self.validate_vercel_candidate(candidate, release["revision"])
+        self.worker("verify", *revision, "--origin", candidate, bypass_secret=self.bypass_secret)
         self.worker("hold", *revision)
         result = run([self.args.vercel, "promote", candidate, "--yes"], timeout=120)
         if result.returncode:
@@ -184,7 +221,11 @@ def main():
     args = parser.parse_args()
     if not args.candidate_suffix.startswith(".") or (args.vercel == "vercel" and not args.project_link):
         parser.error("Configura el proyecto vinculado y el dominio de candidatos.")
-    publisher = Publisher(args)
+    try:
+        publisher = Publisher(args)
+    except PublicationError as error:
+        print(str(error), file=sys.stderr)
+        return 1
     with (args.exports / "publisher.lock").open("a") as lock:
         try:
             fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
@@ -195,7 +236,7 @@ def main():
                 state = publisher.step()
                 if state != "idle" or not args.watch:
                     print(state, flush=True)
-            except (PublicationError, OSError, ValueError, KeyError, TypeError) as error:
+            except (PublicationError, OSError, ValueError, KeyError, TypeError, AttributeError) as error:
                 print(str(error) if isinstance(error, PublicationError) else "invalid_publisher_state", file=sys.stderr)
                 return 1
             if not args.watch:
