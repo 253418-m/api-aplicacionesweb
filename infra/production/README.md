@@ -146,6 +146,8 @@ python infra/production/sqlite_ops.py check "$BACKUP/events.sqlite"
 d exec -T metrics python - purge-metrics /data/cms/events.sqlite < infra/production/sqlite_ops.py
 ```
 
+Consulta [Activación de métricas y retención](METRICAS.md) para programar la purga diaria de observaciones de más de 90 días y preparar el perímetro antes de exponer la ingesta.
+
 Programa la purga de vistas mayores a 90 días, también cuando no hay tráfico. Recoge checksums de las copias, define vencimiento para respaldo y fichero temporal y activa métricas solo después de aprobar consentimiento. Para restaurar, detén los procesos afectados, monta una copia en un volumen nuevo, comprueba integridad y valida los checksums de ZIP, inventario y active.json contra PostgreSQL y el marcador servido. Arranca en modo aislado antes de reabrir el proxy. Conserva la copia anterior hasta verificar el resultado.
 
 ## Puntos de autorización

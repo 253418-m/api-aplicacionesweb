@@ -35,6 +35,6 @@ Un día sin observaciones queda como dato ausente. Las rutas históricas se mide
 
 ## Privacidad y operación
 
-El beacon respeta GPC y DNT y evita iframes. Usa identificadores aleatorios por proyecto que rotan cada 30 días. El envío omite cookies, URL actual, parámetros, referrer y contenido editorial. El servicio carece de campos de IP y user agent. Limita consultas a 90 días y purga filas previas al recibir tráfico.
+Las páginas instrumentadas solo cargan el beacon tras una aceptación explícita. El visitante puede cambiar su preferencia en «Privacidad de estadísticas» y la retirada corta el envío y borra los perfiles del origen, incluso entre pestañas. GPC, DNT y el almacenamiento inaccesible desactivan la medición. El beacon evita iframes y usa identificadores aleatorios por proyecto que rotan cada 30 días. El envío omite cookies, URL actual, parámetros, referrer y contenido editorial. El servicio carece de campos de IP y user agent. Limita consultas a 90 días y purga filas previas al recibir tráfico. La [purga programada](../infra/production/METRICAS.md) cubre periodos sin tráfico.
 
 Antes de habilitarlo en producción, define el consentimiento según el destino, configura TLS, volumen persistente, purga periódica, retención de logs y límites en el proxy. La firma limita la atribución aceptada. El canal público de escritura sigue expuesto a tráfico fabricado ajeno a la navegación. El objetivo representa clics observados.

@@ -36,9 +36,9 @@ class MetricsTests(unittest.TestCase):
         self.event = {key: str(uuid4()) for key in ("visitor", "session", "view_id")}
         self.event["context"] = context("personal-blog", "/posts/test/")
 
-    def collect(self, payload, origin=ORIGIN):
+    def collect(self, payload, origin=ORIGIN, **headers):
         return self.client.post("/v1/collect", content=json.dumps(payload),
-                                headers={"Origin": origin, "Content-Type": "text/plain"})
+                                headers={"Origin": origin, "Content-Type": "text/plain", **headers})
 
     def report(self, **params):
         return self.client.get("/v1/reports", params={"date_from": "2026-12-10", "date_to": "2026-12-11", **params},
@@ -71,6 +71,12 @@ class MetricsTests(unittest.TestCase):
         self.assertEqual(self.collect(dict(self.event, url="private" * 500)).status_code, 413)
         self.assertEqual(self.client.get("/v1/reports?date_from=2026-12-10&date_to=2026-12-11").status_code, 401)
         self.assertEqual(self.report(date_to="2026-12-10").status_code, 422)
+
+    def test_privacy_headers_drop_valid_events(self):
+        with patch("metrics_navigation.main.time", return_value=NOW):
+            for header in ("Sec-GPC", "DNT"):
+                self.assertEqual(self.collect(self.event, **{header: "1"}).status_code, 204)
+            self.assertIsNone(self.report(site_key="personal-blog").json()["summary"]["views_total"])
 
     def test_conversion_updates_and_document_filter(self):
         document = str(uuid4())

@@ -6,6 +6,7 @@ from hmac import digest
 from html import escape
 import json
 import os
+from pathlib import Path
 import re
 from urllib.parse import urlsplit
 
@@ -13,6 +14,7 @@ from .contracts import GeneratorError
 
 
 ARTICLE = re.compile(r"posts/[a-z0-9]+(?:-[a-z0-9]+)*/index\.html")
+CONSENT = Path(__file__).with_name("consent.js").read_bytes()
 STATIC_PAGES = {
     "index.html": ("personal-landing", "/"),
     "posts/index.html": ("personal-blog", "/posts/"),
@@ -57,10 +59,10 @@ def instrument(files, documents, config, admin_url):
                           separators=(",", ":")).encode()
         encoded = urlsafe_b64encode(body).rstrip(b"=")
         token = encoded.decode() + "." + digest(secret, encoded, sha256).hex()
-        script = (f'<script defer referrerpolicy="no-referrer" src="{escape(config["origin"], quote=True)}/v1/beacon.js" '
-                  f'data-project="{project}" data-context="{token}" data-goal="{escape(goal, quote=True)}"></script>\n')
+        script = (f'<script data-beacon="{escape(config["origin"], quote=True)}/v1/beacon.js?v=consent-1" '
+                  f'data-project="{project}" data-context="{token}" data-goal="{escape(goal, quote=True)}">')
         html = file.read_bytes()
-        head = html.lower().rfind(b"</head>")
-        if head < 0:
-            raise GeneratorError("invalid_output", "Falta el encabezado HTML para el beacon.")
-        file.write_bytes(html[:head] + script.encode() + html[head:])
+        body_end = html.lower().rfind(b"</body>")
+        if body_end < 0:
+            raise GeneratorError("invalid_output", "Falta el cierre del cuerpo HTML para el consentimiento.")
+        file.write_bytes(html[:body_end] + script.encode() + CONSENT + b"</script>\n" + html[body_end:])

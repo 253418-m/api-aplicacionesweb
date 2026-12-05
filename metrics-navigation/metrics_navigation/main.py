@@ -103,6 +103,8 @@ def create_app() -> FastAPI:
                 raise ValueError("Objetivo no instrumentado")
         except (ValueError, ValidationError, Base64Error):
             raise HTTPException(422, "Evento o contexto inválido.") from None
+        if request.headers.get("sec-gpc") == "1" or request.headers.get("dnt") == "1":
+            return Response(status_code=204)
         with lock:
             minute = int(monotonic() // 60)
             if minute != window:

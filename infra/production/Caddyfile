@@ -65,12 +65,29 @@
 
 {$METRICS_HOST} {
     header -Server
-    @ingest path /v1/beacon.js /v1/collect
-    handle @ingest {
+    log_skip
+    @beacon {
+        path /v1/beacon.js
+        method GET HEAD
+    }
+    handle @beacon {
+        reverse_proxy core:8017 {
+            transport http {
+                dial_timeout 3s
+                response_header_timeout 8s
+            }
+        }
+    }
+    @collect {
+        path /v1/collect
+        method POST OPTIONS
+    }
+    handle @collect {
         request_body {
             max_size 2048
         }
         reverse_proxy core:8017 {
+            unhealthy_request_count 32
             transport http {
                 dial_timeout 3s
                 response_header_timeout 8s
