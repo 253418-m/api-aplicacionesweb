@@ -197,7 +197,10 @@ def main():
     assert sha256(request(PUBLIC + public_asset)).digest() == before
     assert b["media_id"].encode() in request(PUBLIC + route)
 
-    withdrawn = api(path + "/archive", "POST", expected=202)
+    archive_key = uuid4().hex
+    withdrawn = api(path + "/archive", "POST", key=archive_key)
+    replay = api(path + "/archive", "POST", key=archive_key)
+    assert replay["operation_id"] == withdrawn["operation_id"]
     wait_delivery(withdrawn, intended="WITHDRAWN")
     request(PUBLIC + route, expected=404)
     assert b"ensayo-linux" not in request(PUBLIC + "/posts/")
