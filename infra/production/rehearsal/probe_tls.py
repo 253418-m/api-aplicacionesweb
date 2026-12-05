@@ -2,12 +2,12 @@
 
 import asyncio
 import json
+from importlib.util import find_spec
 from pathlib import Path
 import socket
 import ssl
 import sys
 
-import certifi
 import httpx2
 
 from app.infrastructure.vercel_release import exception_types
@@ -17,11 +17,13 @@ async def probe():
     mode = sys.argv[1]
     host = "candidate.test"
     address = sorted({info[4][0] for info in socket.getaddrinfo(host, 443, type=socket.SOCK_STREAM)})
-    ca = Path(certifi.where())
+    ca = Path("/usr/local/lib/python3.13/site-packages/certifi/cacert.pem")
+    certifi = find_spec("certifi")
     system = Path(ssl.get_default_verify_paths().openssl_cafile)
     settings = dict(trust_env=False, follow_redirects=False, timeout=5)
     print(json.dumps({"probe": mode, "host": host, "addresses": address, "trust_env": False,
-                      "openssl_cafile": str(system.resolve()), "certifi": str(ca),
+                      "openssl_cafile": str(system.resolve()), "certifi_mount": str(ca),
+                      "certifi_implementation": certifi.origin if certifi else None,
                       "system_bytes": system.stat().st_size, "certifi_bytes": ca.stat().st_size}), flush=True)
     try:
         async with httpx2.AsyncClient(**settings) as client:

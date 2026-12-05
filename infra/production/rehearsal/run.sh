@@ -7,7 +7,7 @@ frontend="$(cd "$1" && pwd)"
 work="$(mktemp -d)"
 export REHEARSAL_DIR="$work"
 summary="${GITHUB_STEP_SUMMARY:-/dev/stdout}"
-project="cms-rehearsal-${GITHUB_RUN_ID:-$}"
+project="cms-rehearsal-${GITHUB_RUN_ID:-$$}"
 dc=(docker compose --project-name "$project" --env-file "$work/settings.env"
     -f "$production/compose.yaml" -f "$production/compose.oci.yaml" -f "$rehearsal/compose.yaml")
 
@@ -26,6 +26,7 @@ cleanup() {
     fi
     if [[ -f "$work/settings.env" ]]; then
         "${dc[@]}" ps -a || true
+        "${dc[@]}" exec -T proxy sh -c 'id; ls -ld /site /site/candidate /site/live; for link in candidate live; do if test -e "/site/$link/__cms-release.json"; then ls -lL "/site/$link/__cms-release.json"; fi; done' || true
         if (( status )); then "${dc[@]}" logs --tail=30 || true; fi
         "${dc[@]}" down --volumes --timeout 10 || true
     fi

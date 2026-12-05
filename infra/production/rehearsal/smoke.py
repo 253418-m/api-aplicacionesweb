@@ -95,18 +95,19 @@ def main():
         compiled_in = None
         while time.monotonic() - started < 240:
             step = subprocess.run(publish_command(), capture_output=True, text=True, timeout=90)
-            if step.returncode:
-                if not lose_ack or recovered or step.stderr.strip() != "promotion_uncertain":
-                    raise RuntimeError("Publicador: " + step.stderr.strip())
-                recovered = True
-                # El alias cambió y se perdió la respuesta. Reinicia el worker y conserva el estado.
-                subprocess.run([*COMPOSE, "restart", "delivery-worker"], check=True, timeout=80)
-            if step.stderr and not step.returncode:
-                print(step.stderr.strip(), flush=True)
             state = api("/operations/" + operation["operation_id"])
             if compiled_in is None and state["build_state"] == "SUCCEEDED":
                 compiled_in = time.monotonic() - started
-                print(f"- Compilación observada en {compiled_in:.1f} s", flush=True)
+                print(f"- Compilación observada para revisión {state['manifest_revision']}: {compiled_in:.1f} s", flush=True)
+            messages = step.stderr.strip().splitlines()
+            if step.returncode:
+                if not lose_ack or recovered or not messages or messages[-1] != "promotion_uncertain":
+                    raise RuntimeError("Publicador: " + step.stderr.strip())
+                recovered = True
+                print("- Promoción aplicada con respuesta perdida. Reiniciando el worker.", flush=True)
+                subprocess.run([*COMPOSE, "restart", "delivery-worker"], check=True, timeout=80)
+            if messages:
+                print(step.stderr.strip(), flush=True)
             assert state["delivery_state"] not in {"FAILED", "SUPERSEDED"}, state["error_code"]
             if state["delivery_state"] == intended and not (ROOT / "exports/publisher-state.json").exists():
                 assert not lose_ack or recovered
