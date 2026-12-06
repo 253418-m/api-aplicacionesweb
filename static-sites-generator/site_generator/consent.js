@@ -6,7 +6,7 @@
   settings.innerHTML = `
     <summary>Privacidad de estadísticas</summary>
     <p>Si aceptas, usaremos identificadores aleatorios en este navegador para medir visitas,
-    tiempo de lectura y, en la página del CMS, clics hacia el acceso. Puedes cambiar tu decisión aquí.</p>
+    tiempo de lectura y, en la página del CMS, clics hacia el acceso. Eliminamos diariamente las observaciones de más de 90 días, aunque pueden permanecer temporalmente en respaldos cifrados. Puedes retirar tu consentimiento aquí en cualquier momento. Esto detiene la recopilación futura, pero no elimina automáticamente las observaciones anteriores.</p>
     <button type="button" style="font:inherit;margin:.25rem">Aceptar</button>
     <button type="button" style="font:inherit;margin:.25rem">Rechazar</button>
     <p role="status"></p>`;
