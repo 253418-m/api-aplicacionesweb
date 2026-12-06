@@ -8,9 +8,10 @@ import re
 import sys
 
 import httpx2
-from sqlalchemy import select
+from sqlalchemy import func, select, text
+from sqlalchemy.exc import SQLAlchemyError
 
-from app.core.delivery_config import PUBLICATION_HOLD, DeliverySettings
+from app.core.delivery_config import PUBLICATION_HOLD, SHA256, DeliverySettings
 from app.infrastructure.database.models import DeliveryOperation
 from app.infrastructure.database.session import SessionLocal
 from app.infrastructure.delivery_http import DeliveryError, GeneratorHTTP
@@ -129,6 +130,62 @@ async def rebind(settings: DeliverySettings, expected_desired: int, expected_pub
         dest.public_operation_id = None
 
 
+async def rebind_source(settings: DeliverySettings, source: str, expected_revision: int,
+                        *, apply: bool) -> ActiveRelease:
+    if not settings.delivery_public_origin:
+        raise DeliveryError("public_origin_required")
+    if not SHA256.fullmatch(source) or source == settings.delivery_source_revision or expected_revision < 1:
+        raise DeliveryError("invalid_source_transition")
+    target = settings.model_copy(update={"delivery_source_revision": source})
+    promotion = LocalPromotion(settings.delivery_local_root)
+    async with httpx2.AsyncClient(trust_env=False, follow_redirects=False,
+                                  timeout=settings.delivery_http_timeout_seconds) as client:
+        old_policy = await GeneratorHTTP(settings, client).source_policy()
+        new_policy = await GeneratorHTTP(target, client).source_policy()
+    for policy in (old_policy, new_policy):
+        validate_source_policy(policy, settings.adopted_slugs)
+
+    with SessionLocal.begin() as db:
+        db.execute(text("SET LOCAL lock_timeout = '5s'"))
+        dest = lock_destination(db)
+        if dest.binding != settings.binding:
+            raise DeliveryError("delivery_binding_changed")
+        if (dest.public_revision, dest.desired_revision) != (expected_revision, expected_revision):
+            raise DeliveryError("rebind_state_changed")
+        if db.scalar(select(DeliveryOperation.operation_id).where(
+            DeliveryOperation.deployment_key == dest.deployment_key,
+            (DeliveryOperation.delivery_state == "PENDING") | (DeliveryOperation.lease_until > func.clock_timestamp()),
+        ).limit(1)) is not None:
+            raise DeliveryError("rebind_delivery_in_progress")
+
+        try:
+            (promotion.root / PUBLICATION_HOLD).lstat()
+        except FileNotFoundError:
+            pass
+        else:
+            raise DeliveryError("rebind_publication_held")
+        if (dest.reserved_routes is None
+                or sorted(dest.reserved_routes) != sorted(old_policy.reserved_routes)
+                or dest.asset_digests != old_policy.asset_digests
+                or sorted(new_policy.reserved_routes) != sorted(old_policy.reserved_routes)
+                or new_policy.asset_digests != old_policy.asset_digests):
+            raise DeliveryError("rebind_source_policy_changed")
+
+        release = promotion.current()
+        operation = db.get(DeliveryOperation, dest.public_operation_id)
+        if (release is None or operation is None or release.operation_id != operation.operation_id
+                or operation.deployment_key != dest.deployment_key
+                or operation.manifest_revision != expected_revision or release.revision != expected_revision
+                or operation.artifact_sha256 != release.sha256 or operation.build_state != "SUCCEEDED"
+                or operation.delivery_state not in {"LIVE", "WITHDRAWN"}):
+            raise DeliveryError("rebind_active_release_mismatch")
+        if not await verify(settings, promotion, release, operation.payload, None):
+            raise DeliveryError("rebind_public_release_mismatch")
+        if apply:
+            dest.binding = target.binding
+    return release
+
+
 def main() -> int:
     parser = argparse.ArgumentParser(description="Prepara o verifica un paquete precompilado de Vercel.")
     modes = parser.add_subparsers(dest="command", required=True)
@@ -147,6 +204,12 @@ def main() -> int:
     rebind_mode = modes.add_parser("rebind-import")
     rebind_mode.add_argument("--expected-desired", required=True, type=int)
     rebind_mode.add_argument("--expected-public", required=True, type=int)
+    source_mode = modes.add_parser("rebind-source")
+    source_mode.add_argument("--to-source", required=True)
+    source_mode.add_argument("--expected-revision", required=True, type=int)
+    authorization = source_mode.add_mutually_exclusive_group(required=True)
+    authorization.add_argument("--dry-run", action="store_true")
+    authorization.add_argument("--apply", action="store_true")
     args = parser.parse_args()
     try:
         settings = DeliverySettings()
@@ -156,6 +219,12 @@ def main() -> int:
         if args.command == "rebind-import":
             asyncio.run(rebind(settings, args.expected_desired, args.expected_public))
             print(json.dumps({"public_revision": 0, "desired_revision": args.expected_desired}))
+            return 0
+        if args.command == "rebind-source":
+            release = asyncio.run(rebind_source(settings, args.to_source, args.expected_revision, apply=args.apply))
+            print(json.dumps({"mode": "apply" if args.apply else "dry-run",
+                              "from_source": settings.delivery_source_revision, "to_source": args.to_source,
+                              "active": release.model_dump(mode="json")}))
             return 0
         release, payload = candidate(settings, getattr(args, "revision", None), args.command)
         promo = LocalPromotion(settings.delivery_local_root)
@@ -185,7 +254,7 @@ def main() -> int:
 
         print(release.model_dump_json())
         return 0
-    except (DeliveryError, OSError, TimeoutError, ValueError) as error:
+    except (DeliveryError, OSError, TimeoutError, ValueError, SQLAlchemyError) as error:
         print(json.dumps({"code": error.code if isinstance(error, DeliveryError) else "release_unavailable"}))
         return 1
 

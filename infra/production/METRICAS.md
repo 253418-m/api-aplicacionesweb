@@ -80,6 +80,45 @@ Mantén `/v1/reports` y `/health` en la red privada y conserva el token técnico
 ## Activación posterior autorizada
 
 1. Usa la función `d` de [operación de producción](README.md). Ejecuta `d build generator-api metrics`. En el archivo de entorno gestionado, configura `GENERATOR_METRICS_ORIGIN` con el origen HTTPS analítico y confirma que `PUBLIC_HOST` corresponde al único origen público autorizado.
-2. Ejecuta `d run --rm --no-deps source-register` conservando las exclusiones ya aprobadas y actualiza `DELIVERY_SOURCE_REVISION` con el digest resultante. En una ventana de mantenimiento, pausa el publicador y ejecuta `d up -d --force-recreate core review-agent review-worker generator-api generator-worker preview metrics delivery-worker`. El Core y el worker de entrega reciben el digest y los servicios que comparten el namespace de Core se recrean juntos. Sigue el flujo de [publicación automática](rehearsal/README.md) para reanudar el supervisor.
+2. Registra las fuentes con `d run --rm --no-deps source-register` si todavía falta el registro, conservando las exclusiones aprobadas. Para un destino activo, sigue la transición de fuentes de abajo antes de cambiar `DELIVERY_SOURCE_REVISION`.
 3. Activa y verifica el temporizador. Valida Caddy con `d run --rm --no-deps --entrypoint caddy proxy validate --config /etc/caddy/Caddyfile --adapter caddyfile` o Nginx con `sudo nginx -t`. Tras autorizar la apertura, aplica el proxy mediante `d up -d proxy` si es nuevo, `d exec -T proxy caddy reload --config /etc/caddy/Caddyfile --adapter caddyfile` si ya está activo, o `sudo systemctl reload nginx` para Nginx. Comprueba que el beacon responde y los reportes quedan fuera del perímetro.
-4. Usa la siguiente entrega editorial autorizada para regenerar el artefacto público con el nuevo registro de fuentes. Sigue el flujo automático o los comandos de [staging, verificación y promoción](README.md#proyecto-público). La revisión 14 solo incorpora el consentimiento cuando se publica un artefacto nuevo. No envíes eventos de prueba a producción.
+4. Usa la siguiente entrega editorial autorizada para regenerar el artefacto público con el nuevo registro de fuentes. Sigue el flujo automático o los comandos de [staging, verificación y promoción](README.md#proyecto-público). La revisión 14 permanece intacta y el consentimiento llega al dominio público con la promoción de un artefacto nuevo. No envíes eventos de prueba a producción.
+
+## Transición de fuentes con la revisión 14 activa
+
+Desde el checkout con este comando, usa la función `d` del runbook. Confirma que el generador en ejecución puede leer ambos registros. En la ventana de mantenimiento, pausa el supervisor del publicador, congela las publicaciones y promociones manuales y detén los workers indicados. Mantén disponibles el Core, el generador y el dominio estable. La conexión usa el mismo `CMS_DATABASE_URL` del despliegue, con TLS y validación del host y la CA.
+
+```sh
+OLD=2924ec3a32890f0852eb8f3695d836d8cdfb143b459c373300fad90c92a17222
+NEW=737767d87de3221e4b4ced3690f23ad9f4a2bce5c72c9fbfb2ab22a609e7c3b7
+d build core
+d stop review-worker delivery-worker
+d run --rm --no-deps -e DELIVERY_SOURCE_REVISION="$OLD" delivery-worker \
+  python -m app.cli.vercel_release rebind-source --to-source "$NEW" --expected-revision 14 --dry-run
+d run --rm --no-deps -e DELIVERY_SOURCE_REVISION="$OLD" delivery-worker \
+  python -m app.cli.vercel_release rebind-source --to-source "$NEW" --expected-revision 14 --apply
+```
+
+Continúa únicamente si la aplicación termina correctamente. Actualiza solo `DELIVERY_SOURCE_REVISION` en el archivo de entorno gestionado al valor de `$NEW`. Recrea el Core y los servicios de su namespace. Comprueba la vinculación y los cursores antes de reanudar publicaciones y el supervisor.
+
+```sh
+d up -d --force-recreate core review-agent review-worker generator-api generator-worker preview metrics delivery-worker
+d exec -T delivery-worker python -m app.cli.delivery_worker --verify-only
+d exec -T delivery-worker python -m app.cli.vercel_release status
+```
+
+Para volver a la vinculación anterior mientras la revisión 14 siga estable, conserva ambos registros, vuelve a congelar publicaciones y promociones y ejecuta lo siguiente. Si la revisión avanzó o hay trabajo pendiente, conserva la congelación y reconcilia el estado antes de elegir una revisión esperada.
+
+```sh
+d stop review-worker delivery-worker
+d run --rm --no-deps -e DELIVERY_SOURCE_REVISION="$NEW" delivery-worker \
+  python -m app.cli.vercel_release rebind-source --to-source "$OLD" --expected-revision 14 --dry-run
+d run --rm --no-deps -e DELIVERY_SOURCE_REVISION="$NEW" delivery-worker \
+  python -m app.cli.vercel_release rebind-source --to-source "$OLD" --expected-revision 14 --apply
+```
+
+Tras confirmar la reversión, restaura `DELIVERY_SOURCE_REVISION` al valor de `$OLD` y repite la recreación y las verificaciones. Si se pierde la confirmación del comando, consulta `status` en un contenedor de una sola ejecución con cada digest para identificar qué vinculación quedó confirmada antes de recrear los servicios.
+
+## Reconstrucción sin cambios editoriales
+
+`rebuild_public_site` sigue limitado a PostgreSQL local. Adaptarlo requiere usar la conexión productiva del Core con TLS `verify-full` y encolar una nueva revisión a partir del manifiesto de la operación pública activa, conservando documentos, versiones, selecciones y recursos de ese snapshot. La implementación local lee las filas editoriales actuales, que pueden incluir cambios todavía ausentes del artefacto público. Habilitar TLS por sí solo permitiría publicar esos cambios. La reconstrucción productiva debe pasar por la verificación y promoción habitual.

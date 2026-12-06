@@ -16,7 +16,7 @@ from zipfile import ZipFile, ZipInfo
 import asyncio
 from fastapi.testclient import TestClient
 import httpx2
-from sqlalchemy import select, text
+from sqlalchemy import event, select, text
 from sqlalchemy.exc import SQLAlchemyError
 from sqlalchemy.orm import sessionmaker
 from uuid6 import uuid7
@@ -160,7 +160,7 @@ class SiteDeliveryTests(PostgreSQLTestCase):
     def step(self, worker=None):
         return asyncio.run((worker or self.worker).run_once())
 
-    def prepare(self, operation):
+    def prepare(self, operation, worker=None):
         build = uuid7()
         manifest, zip_bytes = artifact_for(operation.payload, build)
         self.http.submit.return_value = BuildAccepted(build_id=build, operation_id=operation.operation_id,
@@ -172,8 +172,8 @@ class SiteDeliveryTests(PostgreSQLTestCase):
             artifact_sha256=manifest.archive_sha256, updated_at=datetime.now(timezone.utc),
         )
         self.http.artifact.return_value = manifest, zip_bytes
-        self.assertTrue(self.step())
-        self.assertTrue(self.step())
+        self.assertTrue(self.step(worker))
+        self.assertTrue(self.step(worker))
 
     def test_vercel_worker_waits_for_public_bytes_and_recovers(self):
         from app.cli import vercel_release
@@ -264,6 +264,88 @@ class SiteDeliveryTests(PostgreSQLTestCase):
             self.assertEqual(destination.binding, settings.binding)
         self.assertEqual(self.operations()[0].delivery_state, "LIVE")
         self.assertIsNotNone(self.promoter.current())
+
+    def test_source_rebind_simulation_rejections_and_recovery(self):
+        from app.cli import vercel_release
+
+        settings = self.settings.model_copy(update={"delivery_public_origin": "https://public.example"})
+        next_source = "b" * 64
+        target = settings.model_copy(update={"delivery_source_revision": next_source})
+        worker = DeliveryWorker(self.sessions, settings, self.http, self.promoter)
+        asyncio.run(worker.preflight())
+        self.service = DocumentService(self.sessions, DeliveryQueue(settings))
+        doc = self.draft()
+        self.service.publish_document(doc.document_id)
+        operation = self.operations()[0]
+        self.prepare(operation, worker)
+        with patch("app.services.delivery_worker.visible", new_callable=AsyncMock, return_value=True):
+            self.assertTrue(self.step(worker))
+        active = self.promoter.current()
+
+        def binding():
+            with self.sessions() as session:
+                return session.get(DeliveryDestination, "shared-quarto").binding
+
+        def generator(config, _client):
+            policy = self.policy if config.delivery_source_revision == SOURCE else new_policy
+            return AsyncMock(**{"source_policy.return_value": policy})
+
+        def transition(origin=settings, source=next_source, revision=1, *, apply=True):
+            return asyncio.run(vercel_release.rebind_source(origin, source, revision, apply=apply))
+
+        new_policy = self.policy.model_copy(update={"source_revision": next_source})
+        with patch.object(vercel_release, "SessionLocal", self.sessions), \
+                patch.object(vercel_release, "GeneratorHTTP", side_effect=generator), \
+                patch.object(vercel_release, "verify", new_callable=AsyncMock, return_value=True) as verify:
+            self.assertEqual(transition(apply=False), active)
+            self.assertEqual(binding(), settings.binding)
+            with self.assertRaisesRegex(DeliveryError, "rebind_state_changed"):
+                transition(revision=2)
+            hold = self.root / "publication-hold.json"
+            hold.touch()
+            with self.assertRaisesRegex(DeliveryError, "rebind_publication_held"):
+                transition()
+            hold.unlink()
+            with self.sessions.begin() as session:
+                session.get(DeliveryOperation, operation.operation_id).delivery_state = "PENDING"
+            with self.assertRaisesRegex(DeliveryError, "rebind_delivery_in_progress"):
+                transition()
+            with self.sessions.begin() as session:
+                session.get(DeliveryOperation, operation.operation_id).delivery_state = "LIVE"
+            compatible = new_policy
+            new_policy = compatible.model_copy(update={"asset_digests": {"styles.css": "d" * 64}})
+            with self.assertRaisesRegex(DeliveryError, "rebind_source_policy_changed"):
+                transition()
+            new_policy = compatible
+            with self.sessions.begin() as session:
+                session.get(DeliveryOperation, operation.operation_id).artifact_sha256 = "c" * 64
+            with self.assertRaisesRegex(DeliveryError, "rebind_active_release_mismatch"):
+                transition()
+            with self.sessions.begin() as session:
+                session.get(DeliveryOperation, operation.operation_id).artifact_sha256 = active.sha256
+            verify.return_value = False
+            with self.assertRaisesRegex(DeliveryError, "rebind_public_release_mismatch"):
+                transition()
+            verify.return_value = True
+
+            def fail_commit(session):
+                session.flush()
+                raise SQLAlchemyError("simulated commit failure")
+
+            event.listen(self.sessions, "before_commit", fail_commit, once=True)
+            with self.assertRaisesRegex(SQLAlchemyError, "simulated commit failure"):
+                transition()
+            self.assertEqual(binding(), settings.binding)
+            transition()
+            self.assertEqual(binding(), target.binding)
+            with self.assertRaisesRegex(DeliveryError, "delivery_binding_changed"):
+                asyncio.run(worker.preflight())
+            asyncio.run(DeliveryWorker(self.sessions, target, self.http, self.promoter).preflight())
+            transition(target, SOURCE)
+            self.assertEqual(binding(), settings.binding)
+        self.assertEqual(self.promoter.current(), active)
+        self.assertEqual([row.payload for row in self.operations()], [operation.payload])
+        self.assertEqual(self.service.get_document(doc.document_id).status, "PUBLICADO")
 
     def test_receipt_failure_rolls_back_snapshot_state_and_outbox(self):
         doc = self.draft()
